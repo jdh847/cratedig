@@ -280,6 +280,55 @@ def dedup_edges(edges: list) -> list:
 
 
 # --------------------------------------------------------------------------- #
+# artwork — iTunes Search API (free, no key, cached). PURE PRESENTATION:
+# album covers for the report. Never a fact source.
+# --------------------------------------------------------------------------- #
+ART_CACHE_PATH = os.path.join(HERE, "art_cache.json")
+
+
+def load_art() -> dict:
+    if os.path.exists(ART_CACHE_PATH):
+        with open(ART_CACHE_PATH, encoding="utf-8") as fh:
+            return json.load(fh)
+    return {}
+
+
+def save_art(art: dict) -> None:
+    with open(ART_CACHE_PATH, "w", encoding="utf-8") as fh:
+        json.dump(art, fh, ensure_ascii=False, indent=0)
+
+
+def art_term_rec(r: dict) -> str:
+    alb = sorted(r["albums"])
+    album = alb[0][0] if alb else ""
+    return f"{r['source_artist']} {album}".strip()
+
+
+def art_term_edge(e: dict) -> str:
+    tail = e.get("source_album") or e.get("source_track") or ""
+    return f"{e['source_artist']} {tail}".strip()
+
+
+def itunes_art(term: str, art: dict) -> str:
+    key = norm(term)
+    if key in art:
+        return art[key]
+    url = ""
+    try:
+        q = urllib.parse.quote(term)
+        data = _genius_get(  # plain JSON GET; iTunes needs no key
+            f"https://itunes.apple.com/search?term={q}&entity=album&limit=1")
+        results = data.get("results") or []
+        if results:
+            url = (results[0].get("artworkUrl100", "")
+                   .replace("100x100bb", "600x600bb"))
+    except Exception:  # noqa: BLE001
+        url = ""
+    art[key] = url
+    return url
+
+
+# --------------------------------------------------------------------------- #
 # step 3 — aggregate into recommendations
 # --------------------------------------------------------------------------- #
 def owned_artist_set(library: list) -> set:
@@ -360,66 +409,131 @@ def print_report(library, edges, recs, mb_checked, mb_total, interp_n=0):
     print()
 
 
-def write_html(library, edges, recs, path, interp_n=0):
+def write_html(library, edges, recs, path, interp_n=0, art=None):
+    art = art or {}
+
     def esc(x):
         return html.escape(str(x if x is not None else ""))
 
-    cards = []
-    for e in edges:
-        yr = f" · {esc(e['source_year'])}" if e["source_year"] else ""
-        v = (f'<a href="{esc(e["verify_url"])}">verify ↗</a>'
-             if e["verify_url"] else "")
-        cards.append(f"""
-        <div class="edge">
-          <div class="yours">{esc(e['consumer_artist'])} — <b>{esc(e['consumer_track'])}</b></div>
-          <div class="arrow">↳ samples</div>
-          <div class="src">{esc(e['source_artist'])} — <b>{esc(e['source_track'])}</b>{yr}
-            <span class="tag {esc(e['provenance'])}">{esc(e['provenance'])}</span> {v}</div>
-        </div>""")
+    def _grad(seed):  # deterministic gradient for art-less tiles
+        h1 = (sum(ord(c) for c in seed) * 7) % 360
+        h2 = (h1 + 48) % 360
+        return f"linear-gradient(135deg,hsl({h1} 42% 32%),hsl({h2} 38% 18%))"
 
-    recs_html = []
+    def tile(term, label, cls):
+        u = art.get(norm(term), "")
+        if u:
+            return f'<img class="{cls}" src="{esc(u)}" alt="{esc(label)}" loading="lazy">'
+        init = esc((label or "?").strip()[:1].upper())
+        return (f'<div class="{cls} ph" style="background:{_grad(label or term)}">'
+                f'{init}</div>')
+
+    # --- recommendation cards (album-cover grid) ---
+    cards = []
     for r in recs:
         alb = sorted(r["albums"])
-        album_str = alb[0][0] if alb else "(explore this artist)"
-        ds = "".join(f"<li>{esc(d)}</li>" for d in r["descendants"])
-        recs_html.append(f"""
-        <div class="rec">
-          <div class="rechead">◆ {esc(r['source_artist'])} — <b>{esc(album_str)}</b></div>
-          <div class="reccount">{len(r['descendants'])} of your tracks descend from it</div>
-          <ul>{ds}</ul>
+        album = alb[0][0] if alb else "Explore this artist"
+        yr = f" · {esc(alb[0][1])}" if alb and alb[0][1] else (
+            f" · {esc(r['year'])}" if r.get("year") else "")
+        term = art_term_rec(r)
+        n = len(r["descendants"])
+        href = ("https://music.apple.com/search?term="
+                + urllib.parse.quote(f"{r['source_artist']} {album}"))
+        cards.append(f"""
+        <a class="card" href="{href}" target="_blank" rel="noopener">
+          {tile(term, r['source_artist'], 'cover')}
+          <div class="c-title">{esc(album)}</div>
+          <div class="c-artist">{esc(r['source_artist'])}{yr}</div>
+          <div class="c-badge">{n} in your library</div>
+        </a>""")
+
+    # --- genealogy rows (track list) ---
+    rows = []
+    for e in edges:
+        yr = f'<span class="r-yr">{esc(e["source_year"])}</span>' if e["source_year"] else ""
+        v = (f'<a class="verify" href="{esc(e["verify_url"])}" target="_blank" rel="noopener">verify</a>'
+             if e["verify_url"] else "")
+        term = art_term_edge(e)
+        rows.append(f"""
+        <div class="row">
+          {tile(term, e['source_artist'], 'thumb')}
+          <div class="r-meta">
+            <div class="r-from">{esc(e['consumer_artist'])} — {esc(e['consumer_track'])}</div>
+            <div class="r-to">{esc(e['source_artist'])} — <b>{esc(e['source_track'])}</b> {yr}</div>
+          </div>
+          <div class="r-right"><span class="pill {esc(e['provenance'])}">{esc(e['provenance'])}</span>{v}</div>
         </div>""")
 
-    doc = f"""<!doctype html><meta charset="utf-8">
+    doc = f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CrateDig — your sample genealogy</title>
 <style>
-  :root{{color-scheme:dark}}
-  body{{background:#0d0d0f;color:#e9e6df;font:15px/1.55 -apple-system,Inter,system-ui,sans-serif;
-        max-width:760px;margin:48px auto;padding:0 22px}}
-  h1{{font-size:21px;letter-spacing:.2px;margin:0 0 2px}}
-  .sub{{color:#7c7a73;font-size:13px;margin-bottom:34px}}
-  h2{{font-size:12px;text-transform:uppercase;letter-spacing:1.6px;color:#8a8780;
-      border-bottom:1px solid #232327;padding-bottom:7px;margin:40px 0 18px}}
-  .edge{{margin:0 0 22px;padding-left:14px;border-left:2px solid #2a2a30}}
-  .yours{{color:#cfccc4}} .arrow{{color:#5f5d57;font-size:12px;margin:2px 0}}
-  .src{{color:#f0ede5}}
-  .tag{{font-size:10px;text-transform:uppercase;letter-spacing:1px;padding:1px 6px;
-        border-radius:3px;margin-left:6px;vertical-align:1px}}
-  .tag.curated{{background:#27331f;color:#9fd07a}}
-  .tag.musicbrainz{{background:#1f2a33;color:#7ab8d0}}
-  .tag.genius{{background:#33271f;color:#d0a87a}}
-  a{{color:#9aa7d6;text-decoration:none;font-size:12px}} a:hover{{text-decoration:underline}}
-  .rec{{margin:0 0 20px;padding:14px 16px;background:#141417;border:1px solid #232327;border-radius:8px}}
-  .rechead{{font-size:16px}} .reccount{{color:#8a8780;font-size:12px;margin:3px 0 6px}}
-  .rec ul{{margin:0;padding-left:18px;color:#b6b3ab;font-size:13px}}
-  footer{{color:#56544e;font-size:11px;margin-top:44px;border-top:1px solid #232327;padding-top:14px}}
+  :root{{color-scheme:dark; --red:#fc3c44; --bg:#000; --panel:#1c1c1e;
+         --txt:#f5f5f7; --sec:#a1a1a6; --line:#2a2a2c;}}
+  *{{box-sizing:border-box}}
+  body{{background:var(--bg);color:var(--txt);margin:0;
+        font:16px/1.5 -apple-system,"SF Pro Display","SF Pro Text",system-ui,sans-serif;
+        -webkit-font-smoothing:antialiased}}
+  .wrap{{max-width:980px;margin:0 auto;padding:56px 28px 80px}}
+  .eyebrow{{color:var(--red);font-size:13px;font-weight:700;letter-spacing:.4px;
+            text-transform:uppercase;margin:0 0 6px}}
+  h1{{font-size:40px;font-weight:800;letter-spacing:-.6px;margin:0 0 10px}}
+  .sub{{color:var(--sec);font-size:15px;max-width:640px;margin:0 0 8px}}
+  h2{{font-size:24px;font-weight:700;letter-spacing:-.3px;margin:54px 0 4px}}
+  .h2sub{{color:var(--sec);font-size:14px;margin:0 0 22px}}
+
+  /* recommendation grid */
+  .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));
+         gap:26px 22px}}
+  .card{{text-decoration:none;color:inherit;display:block}}
+  .cover,.cover.ph{{width:100%;aspect-ratio:1;border-radius:12px;object-fit:cover;
+         box-shadow:0 10px 30px rgba(0,0,0,.55);display:flex;align-items:center;
+         justify-content:center;font-size:46px;font-weight:800;color:#ffffff22;
+         transition:transform .18s ease}}
+  .card:hover .cover{{transform:translateY(-4px) scale(1.012)}}
+  .c-title{{font-size:15px;font-weight:600;margin:11px 0 1px;line-height:1.3;
+            display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}}
+  .c-artist{{color:var(--sec);font-size:13px;line-height:1.3}}
+  .c-badge{{color:var(--red);font-size:12px;font-weight:600;margin-top:5px}}
+
+  /* genealogy rows */
+  .list{{margin-top:6px}}
+  .row{{display:flex;align-items:center;gap:14px;padding:10px 8px;border-radius:10px}}
+  .row:hover{{background:var(--panel)}}
+  .row + .row{{border-top:1px solid var(--line)}}
+  .row:hover, .row:hover + .row{{border-color:transparent}}
+  .thumb,.thumb.ph{{width:50px;height:50px;border-radius:7px;flex:0 0 auto;object-fit:cover;
+         box-shadow:0 4px 12px rgba(0,0,0,.5);display:flex;align-items:center;
+         justify-content:center;font-size:20px;font-weight:800;color:#ffffff22}}
+  .r-meta{{flex:1;min-width:0}}
+  .r-from{{color:var(--sec);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+  .r-to{{font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+  .r-yr{{color:var(--sec);font-size:12px;margin-left:4px}}
+  .r-right{{display:flex;align-items:center;gap:12px;flex:0 0 auto}}
+  .pill{{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;
+         padding:3px 8px;border-radius:20px;color:#fff}}
+  .pill.curated{{background:#30502a}} .pill.genius{{background:#7a4a1e}}
+  .pill.musicbrainz{{background:#1f4a5a}}
+  .verify{{color:var(--sec);font-size:12px;text-decoration:none}}
+  .verify:hover{{color:var(--txt)}}
+  footer{{color:#6e6e73;font-size:12px;margin-top:64px;border-top:1px solid var(--line);padding-top:18px}}
 </style>
-<h1>Sample genealogy</h1>
-<div class="sub">{len(library)} tracks read from Apple Music · {len(edges)} sampled loops traced to source · {interp_n} interpolations set aside · facts from Genius + curated, never inferred</div>
-<h2>Genealogy — receipts</h2>
-{''.join(cards) or '<p style="color:#7c7a73">No traced samples yet.</p>'}
-<h2>Source records you don't own</h2>
-{''.join(recs_html) or '<p style="color:#7c7a73">Nothing yet.</p>'}
-<footer>CrateDig MVP · sample facts are sourced & verifiable, not model-generated.</footer>
+<body><div class="wrap">
+  <p class="eyebrow">CrateDig</p>
+  <h1>Your sample genealogy</h1>
+  <p class="sub">{len(library)} tracks read from Apple Music · {len(edges)} sampled loops traced to their source · {interp_n} interpolations set aside.</p>
+  <p class="sub" style="color:#6e6e73">Every sample is sourced from Genius &amp; verifiable — never model-generated.</p>
+
+  <h2>Records you don't own</h2>
+  <p class="h2sub">Source records your library was dug from, ranked by how many of your tracks descend from them.</p>
+  <div class="grid">{''.join(cards) or '<p style="color:var(--sec)">Nothing traced yet.</p>'}</div>
+
+  <h2>Genealogy</h2>
+  <p class="h2sub">Each loop in your library, traced back to the record it came from.</p>
+  <div class="list">{''.join(rows) or '<p style="color:var(--sec)">No samples traced yet.</p>'}</div>
+
+  <footer>CrateDig · sample facts sourced &amp; verifiable, album artwork via iTunes. Not a recommender — a provenance graph.</footer>
+</div></body></html>
 """
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(doc)
@@ -493,8 +607,21 @@ def main():
     owned = owned_artist_set(library)
     recs = recommend(samples, owned)
 
+    # fetch album artwork (iTunes, cached) for the cover grid
+    art = load_art()
+    art_terms = [art_term_rec(r) for r in recs] + [art_term_edge(e) for e in samples]
+    todo = [t for t in dict.fromkeys(art_terms) if norm(t) not in art]
+    if todo:
+        print(f"fetching album artwork ({len(todo)} covers, cached after)…")
+        for t in todo:
+            before = len(art)
+            itunes_art(t, art)
+            if len(art) > before:
+                time.sleep(0.2)
+        save_art(art)
+
     print_report(library, samples, recs, mb_checked, len(library), len(interps))
-    write_html(library, samples, recs, args.html, len(interps))
+    write_html(library, samples, recs, args.html, len(interps), art)
     print(f"  HTML report → {args.html}\n")
 
 

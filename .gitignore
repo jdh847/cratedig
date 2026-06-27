@@ -5,3 +5,5 @@ report.html
 # python
 __pycache__/
 *.pyc
+
+art_cache.json
