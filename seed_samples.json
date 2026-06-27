@@ -1,0 +1,24 @@
+[
+  {
+    "consumer_artist": "Kanye West",
+    "consumer_track": "POWER",
+    "source_artist": "King Crimson",
+    "source_track": "21st Century Schizoid Man",
+    "source_album": "In the Court of the Crimson King",
+    "source_year": 1969,
+    "relation": "samples",
+    "provenance": "curated",
+    "verify_url": "https://www.whosampled.com/search/?q=Kanye%20West%20Power%2021st%20Century%20Schizoid%20Man"
+  },
+  {
+    "consumer_artist": "JAY-Z & Kanye West",
+    "consumer_track": "Otis",
+    "source_artist": "Otis Redding",
+    "source_track": "Try a Little Tenderness",
+    "source_album": "Complete & Unbelievable: The Otis Redding Dictionary of Soul",
+    "source_year": 1966,
+    "relation": "samples",
+    "provenance": "curated",
+    "verify_url": "https://www.whosampled.com/search/?q=Otis%20Jay-Z%20Kanye%20Try%20a%20Little%20Tenderness"
+  }
+]

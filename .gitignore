@@ -1,0 +1,7 @@
+# generated / derived artifacts
+genius_cache.json
+report.html
+
+# python
+__pycache__/
+*.pyc
