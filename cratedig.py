@@ -31,6 +31,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -48,10 +49,12 @@ STOPWORDS = {"the", "and", "feat", "featuring", "ft", "with", "a", "of"}
 # --------------------------------------------------------------------------- #
 def norm(s: str) -> str:
     """Lowercase, strip feat/brackets/punctuation, collapse whitespace."""
-    s = s.lower()
+    # fold Latin accents (JAŸ-Z -> jay z); keep CJK and other scripts intact
+    s = unicodedata.normalize("NFKD", s.lower())
+    s = unicodedata.normalize("NFC", re.sub(r"[\u0300-\u036f]", "", s))
     s = re.sub(r"\(feat[^)]*\)|\[feat[^\]]*\]", " ", s)
     s = re.sub(r"\(.*?\)|\[.*?\]", " ", s)
-    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    s = re.sub(r"[\W_]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -118,6 +121,67 @@ def read_library() -> list:
         seen.add(key)
         out.append((artist, track))
     return out
+
+
+RECENT_APPLESCRIPT = r'''
+tell application "Music"
+    set pl to library playlist 1
+    set aaL to (album artist of every track of pl)
+    set arL to (artist of every track of pl)
+    set nmL to (name of every track of pl)
+    set albL to (album of every track of pl)
+    set daL to (date added of every track of pl)
+end tell
+set nowd to (current date)
+set out to ""
+repeat with i from 1 to (count of nmL)
+    set ar to item i of aaL
+    if ar is "" then set ar to item i of arL
+    set da to item i of daL
+    if da is missing value then
+        set secs to -2000000000
+    else
+        set secs to ((da - nowd) as integer)
+    end if
+    set out to out & (secs as text) & tab & ar & tab & (item i of nmL) & tab & (item i of albL) & linefeed
+end repeat
+return out
+'''
+
+
+def recent_targets(n_albums: int):
+    """The tracks of the N most-recently-added albums. Returns (targets, albums)."""
+    try:
+        raw = subprocess.run(["osascript", "-e", RECENT_APPLESCRIPT],
+                             capture_output=True, text=True, timeout=180)
+    except Exception as e:  # noqa: BLE001
+        sys.exit(f"Could not talk to Apple Music: {e}")
+    if raw.returncode != 0:
+        sys.exit(f"AppleScript error: {raw.stderr.strip()}")
+
+    rows = []  # (secs, artist, track, album)
+    for line in raw.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4:
+            continue
+        try:
+            secs = int(parts[0])
+        except ValueError:
+            continue
+        rows.append((secs, parts[1].strip(), parts[2].strip(), parts[3].strip()))
+    rows.sort(key=lambda r: r[0], reverse=True)  # most recent (closest to 0) first
+
+    albums, targets = [], []
+    album_keys = set()
+    for secs, artist, track, album in rows:
+        ak = norm(f"{artist} {album}")
+        if ak not in album_keys:
+            if len(album_keys) >= n_albums:
+                continue
+            album_keys.add(ak)
+            albums.append((artist, album))
+        targets.append((artist, track))
+    return targets, albums
 
 
 # --------------------------------------------------------------------------- #
@@ -226,26 +290,49 @@ def _genius_get(url: str, timeout: int = 12):
         return json.load(r)
 
 
-def genius_lookup(artist: str, track: str, cache: dict) -> list:
-    """What this track samples/interpolates, from Genius. Sourced, not inferred."""
-    ck = f"{norm(artist)}|{norm(track)}"
+def same_song(artist: str, track: str, hit: dict) -> bool:
+    """Is this search hit really the library track? Title equal, artist shared."""
+    title = norm(hit.get("title") or "")
+    names = hit.get("artist_names") or hit.get("primary_artist", {}).get("name", "")
+    return bool(title) and title == norm(track) and bool(tokens(artist) & tokens(names))
+
+
+def search_queries(artist: str, track: str) -> list:
+    """Full string first, then lead artist + bare title: long "feat." queries
+    often return only translation pages."""
+    bare = re.sub(r"\s*[(\[](?:feat|ft|with)\b[^)\]]*[)\]]", "", track, flags=re.I)
+    lead = re.split(r"\s*(?:&|,| x )\s*", artist)[0]
+    return list(dict.fromkeys([f"{artist} {track}", f"{lead} {bare}", f"{bare} {lead}"]))
+
+
+def genius_lookup(artist: str, track: str, cache: dict) -> list | None:
+    """What this track samples/interpolates, from Genius. Sourced, not inferred.
+
+    Returns None when the lookup itself failed; failures are never cached, so
+    the next run retries them.
+    """
+    # v2: entries written before hits were verified are ignored
+    ck = f"v2|{norm(artist)}|{norm(track)}"
     if ck in cache:
         return cache[ck]
 
     edges = []
     try:
-        q = urllib.parse.quote(f"{artist} {track}")
-        hits = _genius_get(f"https://genius.com/api/search/multi?q={q}")
         song = None
-        for sec in hits.get("response", {}).get("sections", []):
-            if sec.get("type") == "song" and sec.get("hits"):
-                song = sec["hits"][0]["result"]
+        for query in search_queries(artist, track):
+            hits = _genius_get("https://genius.com/api/search/multi?q="
+                               + urllib.parse.quote(query))
+            song = next(
+                (h["result"]
+                 for sec in hits["response"]["sections"] if sec.get("type") == "song"
+                 for h in sec.get("hits", []) if same_song(artist, track, h["result"])),
+                None)
+            if song:
                 break
         if song:
             detail = _genius_get(
                 f"https://genius.com/api/songs/{song['id']}?text_format=plain")
-            sd = detail.get("response", {}).get("song", {})
-            for rel in sd.get("song_relationships", []):
+            for rel in detail["response"]["song"].get("song_relationships", []):
                 rtype = rel.get("relationship_type")
                 if rtype not in ("samples", "interpolates"):
                     continue
@@ -261,17 +348,18 @@ def genius_lookup(artist: str, track: str, cache: dict) -> list:
                         "relation": rtype,
                         "verify_url": src.get("url") or song.get("url"),
                     })
-    except Exception:  # noqa: BLE001  network / shape change -> skip, stay quiet
-        pass
+    except Exception:  # noqa: BLE001  network / rate limit / shape change
+        return None
 
-    cache[ck] = edges  # cache misses too: don't re-hammer a track with no data
+    cache[ck] = edges  # a clean "no data" is cached; a failure above is not
     return edges
 
 
 def dedup_edges(edges: list) -> list:
     seen, out = set(), []
     for e in edges:
-        k = (norm(e["consumer_track"]), norm(e["source_artist"]), norm(e["source_track"]))
+        k = (norm(e["consumer_artist"]), norm(e["consumer_track"]),
+             norm(e["source_artist"]), norm(e["source_track"]))
         if k in seen:
             continue
         seen.add(k)
@@ -300,8 +388,8 @@ def save_art(art: dict) -> None:
 
 def art_term_rec(r: dict) -> str:
     alb = sorted(r["albums"])
-    album = alb[0][0] if alb else ""
-    return f"{r['source_artist']} {album}".strip()
+    tail = alb[0][0] if alb else r["source_track"]
+    return f"{r['source_artist']} {tail}".strip()
 
 
 def art_term_edge(e: dict) -> str:
@@ -331,41 +419,53 @@ def itunes_art(term: str, art: dict) -> str:
 # --------------------------------------------------------------------------- #
 # step 3 — aggregate into recommendations
 # --------------------------------------------------------------------------- #
-def owned_artist_set(library: list) -> set:
-    return {norm(a) for a, _ in library}
+def owns(library_titles: dict, artist: str, track: str) -> bool:
+    """True only if this recording (same title, shared artist) is in the library."""
+    wanted = tokens(artist)
+    return any(wanted & have for have in library_titles.get(norm(track), []))
 
 
-def recommend(edges: list, owned: set) -> list:
-    """Source records you don't own, ranked by convergence then crate-dig depth.
+def title_index(library: list) -> dict:
+    index = {}
+    for artist, track in library:
+        index.setdefault(norm(track), []).append(tokens(artist))
+    return index
 
-    Primary: how many of your tracks descend from it (convergence).
+
+def recommend(edges: list, library: list) -> list:
+    """Source recordings you don't own, ranked by convergence then crate-dig depth.
+
+    Primary: how many of your tracks sample this same recording (convergence).
     Secondary: how old the source is (older = deeper dig = more interesting).
     """
+    owned = title_index(library)
     by_src = {}
     for e in edges:
-        key = norm(e["source_artist"])
-        if not key or key.startswith("see "):  # rows w/o a resolved artist
+        artist, title = norm(e["source_artist"]), norm(e["source_track"])
+        if not artist or not title or artist.startswith("see "):  # unresolved artist
             continue
-        if key in owned:
-            continue  # you already have this artist
-        slot = by_src.setdefault(key, {
+        if owns(owned, e["source_artist"], e["source_track"]):
+            continue
+        slot = by_src.setdefault((artist, title), {
             "source_artist": e["source_artist"],
+            "source_track": e["source_track"],
             "albums": set(),
-            "year": year_int(e["source_year"]),
+            "year": None,
             "descendants": [],
         })
         if e["source_album"]:
             slot["albums"].add((e["source_album"], e["source_year"]))
-        slot["descendants"].append(f"{e['consumer_artist']} — {e['consumer_track']}")
+        mine = f"{e['consumer_artist']} — {e['consumer_track']}"
+        if mine not in slot["descendants"]:
+            slot["descendants"].append(mine)
         yr = year_int(e["source_year"])
         if yr and (slot["year"] is None or yr < slot["year"]):
             slot["year"] = yr
-    ranked = sorted(
+    return sorted(
         by_src.values(),
         key=lambda x: (len(x["descendants"]), -(x["year"] or THIS_YEAR)),
         reverse=True,
     )
-    return ranked
 
 
 # --------------------------------------------------------------------------- #
@@ -394,16 +494,16 @@ def print_report(library, edges, recs, mb_checked, mb_total, interp_n=0):
         if e["verify_url"]:
             print(f"      verify: {e['verify_url']}")
 
-    print("\n\n  SOURCE RECORDS YOU DON'T OWN " + "-" * 33)
+    print("\n\n  SOURCE RECORDINGS YOU DON'T OWN " + "-" * 30)
     if not recs:
         print("  (nothing to recommend from traced edges yet)")
     for r in recs:
         alb = sorted(r["albums"])
-        album_str = alb[0][0] if alb else "(explore this artist)"
+        album_str = f"  [{alb[0][0]}]" if alb else ""
         ay = alb[0][1] if alb and alb[0][1] else r["year"]
         ys = f" ({ay})" if ay else ""
-        print(f"\n  ◆ {r['source_artist']} — {album_str}{ys}")
-        print(f"     {len(r['descendants'])} track(s) in your library descend from it:")
+        print(f"\n  ◆ {r['source_artist']} — {r['source_track']}{ys}{album_str}")
+        print(f"     {len(r['descendants'])} track(s) in your library sample it:")
         for d in r["descendants"]:
             print(f"       · {d}")
     print()
@@ -432,17 +532,17 @@ def write_html(library, edges, recs, path, interp_n=0, art=None):
     cards = []
     for r in recs:
         alb = sorted(r["albums"])
-        album = alb[0][0] if alb else "Explore this artist"
+        title = r["source_track"]
         yr = f" · {esc(alb[0][1])}" if alb and alb[0][1] else (
             f" · {esc(r['year'])}" if r.get("year") else "")
         term = art_term_rec(r)
         n = len(r["descendants"])
         href = ("https://music.apple.com/search?term="
-                + urllib.parse.quote(f"{r['source_artist']} {album}"))
+                + urllib.parse.quote(f"{r['source_artist']} {title}"))
         cards.append(f"""
         <a class="card" href="{href}" target="_blank" rel="noopener">
           {tile(term, r['source_artist'], 'cover')}
-          <div class="c-title">{esc(album)}</div>
+          <div class="c-title">{esc(title)}</div>
           <div class="c-artist">{esc(r['source_artist'])}{yr}</div>
           <div class="c-badge">{n} in your library</div>
         </a>""")
@@ -524,8 +624,8 @@ def write_html(library, edges, recs, path, interp_n=0, art=None):
   <p class="sub">{len(library)} tracks read from Apple Music · {len(edges)} sampled loops traced to their source · {interp_n} interpolations set aside.</p>
   <p class="sub" style="color:#6e6e73">Every sample is sourced from Genius &amp; verifiable — never model-generated.</p>
 
-  <h2>Records you don't own</h2>
-  <p class="h2sub">Source records your library was dug from, ranked by how many of your tracks descend from them.</p>
+  <h2>Recordings you don't own</h2>
+  <p class="h2sub">Source recordings your library was dug from, ranked by how many of your tracks sample each one.</p>
   <div class="grid">{''.join(cards) or '<p style="color:var(--sec)">Nothing traced yet.</p>'}</div>
 
   <h2>Genealogy</h2>
@@ -550,6 +650,8 @@ def main():
                     help="cap Genius lookups this run (0 = no cap; cached so re-runs are free)")
     ap.add_argument("--only", default="",
                     help="comma-separated artist substrings to restrict the scan, e.g. 'kanye,tyler'")
+    ap.add_argument("--latest", type=int, default=0,
+                    help="scan only the N most recently added albums")
     ap.add_argument("--mb-limit", type=int, default=0,
                     help="how many tracks to check against MusicBrainz (rate-limited; default off)")
     ap.add_argument("--html", default=os.path.join(HERE, "report.html"),
@@ -564,9 +666,15 @@ def main():
     edges = edges_from_seed(library, seed)
 
     # focus set for engine lookups (the whole library is still what we read/own)
-    filters = [f.strip() for f in args.only.lower().split(",") if f.strip()]
-    targets = [(a, t) for a, t in library
-               if not filters or any(f in a.lower() for f in filters)]
+    if args.latest:
+        targets, latest_albums = recent_targets(args.latest)
+        print(f"  newest {len(latest_albums)} albums added to your library:")
+        for artist, album in latest_albums:
+            print(f"    · {artist} — {album}")
+    else:
+        filters = [f.strip() for f in args.only.lower().split(",") if f.strip()]
+        targets = [(a, t) for a, t in library
+                   if not filters or any(f in a.lower() for f in filters)]
 
     if args.genius:
         cap = args.genius_limit or len(targets)
@@ -575,16 +683,21 @@ def main():
               f"{' of ' + str(len(targets)) + ' in focus' if cap < len(targets) else ''}, "
               f"cached after first pass)…")
         cache = load_cache()
+        failed = 0
         try:
             for i, (artist, track) in enumerate(scan, 1):
                 before = len(cache)
-                edges.extend(genius_lookup(artist, track, cache))
-                if len(cache) > before:      # a real network call happened
+                found = genius_lookup(artist, track, cache)
+                failed += found is None
+                edges.extend(found or [])
+                if found is None or len(cache) > before:  # a network call happened
                     time.sleep(0.6)          # be polite to the undocumented endpoint
                 if i % 25 == 0:
                     print(f"    …{i}/{len(scan)}")
         finally:
             save_cache(cache)
+        if failed:
+            print(f"  {failed} lookups failed (not cached; run again to retry)")
 
     mb_checked = 0
     if args.mb_limit > 0:
@@ -604,8 +717,7 @@ def main():
     samples = [e for e in edges if e.get("relation", "samples") == "samples"]
     interps = [e for e in edges if e.get("relation") == "interpolates"]
 
-    owned = owned_artist_set(library)
-    recs = recommend(samples, owned)
+    recs = recommend(samples, library)
 
     # fetch album artwork (iTunes, cached) for the cover grid
     art = load_art()
